@@ -161,7 +161,7 @@ def load_baostock(index: str, start: str, end: str, limit: int | None = None) ->
                 rename_date, old_symbol = BAOSTOCK_PRE_RENAME.get(code, ("", ""))
                 symbol = old_symbol if old_symbol and end < rename_date else ("sh." if code.startswith("6") else "sz.") + code
                 raw = pd.read_csv(path) if path.exists() else pd.DataFrame()
-                needs_download = raw.empty or not raw["adjustflag"].astype(str).eq("1").all()
+                needs_download = raw.empty
                 if needs_download:
                     for attempt in range(3):
                         result = bs.query_history_k_data_plus(
@@ -179,8 +179,15 @@ def load_baostock(index: str, start: str, end: str, limit: int | None = None) ->
                 if raw.empty:
                     no_history.append(code)
                 else:
-                    if not raw["adjustflag"].astype(str).eq("1").all():
+                    adjusted = raw["adjustflag"].astype(str).eq("1")
+                    # Some IPO series include an unadjusted leading row. Use
+                    # only the consecutive adjusted history after that row.
+                    adjusted_start = adjusted.to_numpy().argmax()
+                    if not adjusted.any() or not adjusted.iloc[adjusted_start:].all():
                         raise ValueError("未返回后复权数据")
+                    if adjusted_start:
+                        print(f"[行情说明] {code}: 排除 {adjusted_start} 条开头的未复权记录", flush=True)
+                        raw = raw.iloc[adjusted_start:]
                     if needs_download:
                         pending = path.with_suffix(".tmp")
                         raw.to_csv(pending, index=False)
