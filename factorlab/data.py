@@ -13,6 +13,9 @@ import numpy as np
 import pandas as pd
 
 REQUIRED = ["date", "code", "close", "volume", "amount", "mktcap"]
+# BaoStock keeps the pre-renaming adjustment series under the old ticker.
+# AVIC Chengdu changed 300114 to 302132 after this backtest window.
+BAOSTOCK_PRE_RENAME = {"302132": ("20250217", "sz.300114")}
 
 
 def make_synthetic(n_stocks: int = 300, start: str = "2018-01-01", end: str = "2024-12-31",
@@ -155,24 +158,33 @@ def load_baostock(index: str, start: str, end: str, limit: int | None = None) ->
         for i, code in enumerate(codes, 1):
             path = cache / f"{code}_{start}_{end}.csv"
             try:
-                if path.exists():
-                    raw = pd.read_csv(path)
-                else:
-                    symbol = ("sh." if code.startswith("6") else "sz.") + code
-                    result = bs.query_history_k_data_plus(
-                        symbol, "date,close,volume,amount,turn,tradestatus,adjustflag",
-                        start_date=start_day, end_date=end_day, frequency="d", adjustflag="1",
-                    )
-                    raw = result.get_data()
-                    if result.error_code != "0":
+                rename_date, old_symbol = BAOSTOCK_PRE_RENAME.get(code, ("", ""))
+                symbol = old_symbol if old_symbol and end < rename_date else ("sh." if code.startswith("6") else "sz.") + code
+                raw = pd.read_csv(path) if path.exists() else pd.DataFrame()
+                needs_download = raw.empty or not raw["adjustflag"].astype(str).eq("1").all()
+                if needs_download:
+                    for attempt in range(3):
+                        result = bs.query_history_k_data_plus(
+                            symbol, "date,close,volume,amount,turn,tradestatus,adjustflag",
+                            start_date=start_day, end_date=end_day, frequency="d", adjustflag="1",
+                        )
+                        raw = result.get_data()
+                        if result.error_code == "0":
+                            break
+                        if attempt < 2:
+                            time.sleep(attempt + 1)
+                            bs.login()
+                    else:
                         raise RuntimeError(result.error_msg)
-                    if not raw.empty:
-                        raw.to_csv(path, index=False)
                 if raw.empty:
                     no_history.append(code)
                 else:
                     if not raw["adjustflag"].astype(str).eq("1").all():
                         raise ValueError("未返回后复权数据")
+                    if needs_download:
+                        pending = path.with_suffix(".tmp")
+                        raw.to_csv(pending, index=False)
+                        pending.replace(path)
                     d = raw[["date", "close", "volume", "amount"]].copy()
                     d["date"] = pd.to_datetime(d["date"])
                     d["code"] = code
